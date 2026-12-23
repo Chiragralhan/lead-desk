@@ -296,3 +296,55 @@ Added `test/migrations.test.js` (3 tests with `t.after()` cleanup for servers, D
 - **Full suite after fix (`npm test`)**: 29 pass, 0 fail (`2122.306 ms`).
 - **Build after fix (`npm run build`)**: succeeded (`1.75 s`).
 - **Integrity verification**: SHA-256 checksums for `data/lead-desk.db` and `server/migrations/001`–`003` are unchanged from before implementation.
+
+## Incident 6 — Duplicate leads and duplicate thank-you messages
+
+### Reported Symptom
+Mobile users tapping Send more than once on slow connections (or retrying after transient errors) create duplicate lead records and receive duplicate thank-you messages.
+
+### Investigation & Root Cause
+- **Frontend already reuses `submission_id`**: `web/src/EnquiryForm.jsx` generates `submissionId` once via `useState(() => crypto.randomUUID())`, sends it on `POST /api/leads`, and only rotates it after a successful `2xx` response. No frontend change was required.
+- **No uniqueness or idempotency enforcement on the backend/schema**: `leads.submission_id` in `server/migrations/001_init.sql` had no uniqueness constraint, and `POST /api/leads` (`server/app.js`) inserted every request unconditionally.
+- **Mailer invoked before database persistence**: `await mailer.send(...)` ran *before* `INSERT INTO leads`, so even a unique constraint on `leads` alone would still allow duplicate thank-you emails on concurrent or repeated requests.
+- **Reproduced before fix** (isolated temp file DB, two separate SQLite connections/app instances, `25 ms` mailer delay):
+  - Sequential same `submission_id`: `[201 { id: 1 }, 201 { id: 2 }]` → `2` leads, `2` outbox rows, `2` mailer calls.
+  - Concurrent same `submission_id`: `[201 { id: 1 }, 201 { id: 2 }]` → `2` leads, `2` outbox rows, `2` mailer calls.
+  - Same `submission_id` with different payload: `[201 { id: 1 }, 201 { id: 2 }]` → `2` leads, `2` outbox rows, `2` mailer calls.
+
+### Why a Unique Index Directly on `leads.submission_id` Was Rejected
+Testing `CREATE UNIQUE INDEX idx_leads_submission_id ON leads (submission_id) WHERE submission_id IS NOT NULL` against an isolated DB containing duplicate historical non-NULL `submission_id` rows caused `migrate(db)` to fail and roll back cleanly (`UNIQUE constraint failed: leads.submission_id`). While safe against data loss, it would block deployment on any production database that already accumulated duplicate submissions until an operator manually reconciled them.
+
+### Design & Minimal Fix
+1. **New migration `server/migrations/005_lead_submissions.sql`** (leaves `001`–`004` byte-for-byte unchanged and leaves all historical `leads` rows untouched):
+   - Adds a separate `lead_submissions` idempotency registry table with `submission_id TEXT PRIMARY KEY NOT NULL`, `lead_id INTEGER NOT NULL REFERENCES leads(id)`, `payload_hash TEXT NOT NULL`, `email_status TEXT NOT NULL DEFAULT 'sending' CHECK (email_status IN ('pending', 'sending', 'sent'))`, and `created_at`.
+2. **SQLite busy timeout (`server/db.js`)**:
+   - Added `PRAGMA busy_timeout = 5000` for file-backed connections to reduce transient `SQLITE_BUSY` errors when multiple connections enter short write transactions simultaneously. This mitigates brief contention; it does not eliminate every possible contention failure under heavy load.
+3. **Request normalization & immutable payload hash (`server/app.js`)**:
+   - Rejects unsupported non-string `submission_id` values with `400`.
+   - Normalizes missing, `null`, and blank `submission_id` values to `null`, preserving existing non-idempotent `201` behavior (and existing mailer failure semantics) for legacy callers.
+   - Computes a SHA-256 hash (`node:crypto`) of canonical normalized `[trimmedName, trimmedEmail.toLowerCase(), normalizedPhone, trimmedMessage, leadTeam]` (where missing/blank `phone` normalizes to `null`). Storing the immutable hash in `lead_submissions` ensures subsequent edits to mutable `leads` fields do not trigger false `409` conflicts on retries.
+4. **Short synchronous transaction & atomic email claim (`server/app.js`)**:
+   - Runs `BEGIN IMMEDIATE` (never held across `await`):
+     - New `submission_id`: inserts into `leads` and `lead_submissions` with `email_status = 'sending'`, commits, calls `mailer.send()`, and returns `201 { id }`.
+     - Existing `submission_id` with different `payload_hash`: commits with no side effects and returns `409`.
+     - Existing `submission_id` with matching `payload_hash`: reuses `lead_id`; atomically claims `pending → sending` only if `email_status === 'pending'`; skips mailer if `'sending'` or `'sent'`; returns `200 { id }`.
+   - On transaction error, executes `ROLLBACK` so no partial lead/registry record remains.
+5. **Mailer state separation & failure recovery**:
+   - If `mailer.send()` throws before persisting a message, `email_status` is reset to `'pending'` and the error propagates (`500`), allowing a subsequent matching retry to recover and send the missing thank-you email without duplicating the lead.
+   - Updating `email_status = 'sent'` occurs *outside* the mailer `catch` block so a DB error after a successful send leaves the row in `'sending'` rather than resetting to `'pending'` (avoiding duplicate delivery on retry).
+
+### Regression Tests & Results
+Added `test/leads-idempotency.test.js` (13 deterministic tests with full cleanup):
+- Sequential duplicate `submission_id`, concurrent duplicate across two instances/connections, equivalent normalized payloads, conflicting payload (`409`), immutable payload hash after lead edits, distinct `submission_id` with identical customer info, missing/null/blank `submission_id`, non-string `submission_id` (`400`), mailer failure + retry recovery, concurrent retries after mailer failure, sent-state update failure after mailer success, duplicate after application restart, and migration `005` compatibility over historical duplicate `submission_id` rows.
+
+- **Before fix (`node --test test/leads-idempotency.test.js`)**: 1 pass, 12 fail (`1282.2696 ms`) — only `distinct submission_ids` passed; duplicates returned `201` instead of `200`/`409`, blank `submission_id` was not normalized to `NULL` (`2 !== 4`), non-string `submission_id` returned `201 !== 400`, mailer failure left `0` leads, and restart/post-005 duplicates returned `201 !== 200`.
+- **After fix (`node --test test/leads-idempotency.test.js`)**: 13 pass, 0 fail (`4399.7896 ms`).
+- **Full suite after fix (`npm test`)**: 42 pass, 0 fail (`8091.4128 ms`).
+- **Build after fix (`npm run build`)**: succeeded (`1.71 s`).
+- **Integrity verification**: SHA-256 checksums for `data/lead-desk.db` and `server/migrations/001`–`004` are unchanged.
+
+### Remaining Limitations
+- **Historical pre-`005` `submission_id` values**: Left untouched in `leads` and not automatically registered in `lead_submissions`; the first post-migration retry of a pre-`005` `submission_id` may create another lead (and register it for future retries).
+- **Requests without `submission_id`**: Intentionally remain non-idempotent for backward compatibility.
+- **Hard crash / ambiguous external email provider failure**: If a process terminates hard while `email_status = 'sending'` (or a sent-state DB update fails), the row stays `'sending'` and is not automatically retried. This prevents duplicate sends at the cost of manual recovery.
+- **Simulated outbox vs. external delivery**: Guarantees apply to the SQLite database and simulated `outbox` table. True exactly-once delivery through an external email provider requires provider-side idempotency keys or a transactional outbox worker, which are outside this incident's scope.

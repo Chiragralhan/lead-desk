@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import express from 'express';
 import { createMailer } from './lib/mailer.js';
 import { leadScope } from './lib/access.js';
@@ -43,19 +44,89 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
     if (!name?.trim() || !email?.includes('@') || !message?.trim()) {
       return res.status(400).json({ error: 'Name, a valid email and a message are required' });
     }
+    if (submission_id !== undefined && submission_id !== null && typeof submission_id !== 'string') {
+      return res.status(400).json({ error: 'Invalid submission_id' });
+    }
+
+    const trimmedName = name.trim();
+    const trimmedEmail = email.trim();
+    const trimmedMessage = message.trim();
     const leadTeam = TEAMS.includes(team) ? team : 'sales';
-
-    await mailer.send({
-      to: email,
+    const submissionId = typeof submission_id === 'string' && submission_id.trim() ? submission_id.trim() : null;
+    const normalizedPhone = typeof phone === 'string' && phone.trim() ? phone.trim() : null;
+    const emailPayload = {
+      to: trimmedEmail,
       subject: 'Thanks for your enquiry',
-      body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
-    });
+      body: `Hi ${trimmedName}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
+    };
 
-    const result = db
-      .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submission_id ?? null);
+    // Preserve existing non-idempotent behavior when no submission_id is supplied.
+    if (!submissionId) {
+      await mailer.send(emailPayload);
+      const result = db
+        .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id) VALUES (?, ?, ?, ?, ?, NULL)')
+        .run(trimmedName, trimmedEmail, phone ?? null, trimmedMessage, leadTeam);
+      return res.status(201).json({ id: Number(result.lastInsertRowid) });
+    }
 
-    res.status(201).json({ id: Number(result.lastInsertRowid) });
+    const payloadHash = createHash('sha256')
+      .update(JSON.stringify([trimmedName, trimmedEmail.toLowerCase(), normalizedPhone, trimmedMessage, leadTeam]))
+      .digest('hex');
+
+    let isNew = false;
+    let leadId;
+    let conflict = false;
+    let claimedEmail = false;
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = db
+        .prepare('SELECT lead_id, payload_hash, email_status FROM lead_submissions WHERE submission_id = ?')
+        .get(submissionId);
+
+      if (!existing) {
+        const result = db
+          .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(trimmedName, trimmedEmail, phone ?? null, trimmedMessage, leadTeam, submissionId);
+        leadId = Number(result.lastInsertRowid);
+        db.prepare(
+          'INSERT INTO lead_submissions (submission_id, lead_id, payload_hash, email_status) VALUES (?, ?, ?, ?)',
+        ).run(submissionId, leadId, payloadHash, 'sending');
+        isNew = true;
+        claimedEmail = true;
+      } else if (existing.payload_hash !== payloadHash) {
+        conflict = true;
+      } else {
+        leadId = existing.lead_id;
+        if (existing.email_status === 'pending') {
+          db.prepare(
+            "UPDATE lead_submissions SET email_status = 'sending' WHERE submission_id = ? AND email_status = 'pending'",
+          ).run(submissionId);
+          claimedEmail = true;
+        }
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    if (conflict) {
+      return res.status(409).json({ error: 'Submission ID already used with a different enquiry payload' });
+    }
+
+    if (claimedEmail) {
+      try {
+        await mailer.send(emailPayload);
+      } catch (err) {
+        db.prepare("UPDATE lead_submissions SET email_status = 'pending' WHERE submission_id = ?").run(submissionId);
+        throw err;
+      }
+      // Kept outside the mailer catch so a failed status update never triggers a duplicate send on retry.
+      db.prepare("UPDATE lead_submissions SET email_status = 'sent' WHERE submission_id = ?").run(submissionId);
+    }
+
+    res.status(isNew ? 201 : 200).json({ id: leadId });
   });
 
   app.get('/api/stats', (req, res) => {
