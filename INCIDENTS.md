@@ -47,3 +47,55 @@ Added `test/digest.test.js` with:
 - **After fix (`TZ=UTC node --test test/digest.test.js`)**: 2 pass, 0 fail.
 - **Full suite after fix (`npm test`)**: 6 pass, 0 fail (`629.0351 ms`).
 - **Build after fix (`npm run build`)**: succeeded (`1.17 s`).
+
+## Incident 2 — "Leads today" counter drops back to zero on the live site
+
+### Reported Symptom
+The "Leads today" counter displayed on the dashboard (polled every 10 seconds via `GET /api/stats`) intermittently drops back to zero or shows inconsistent lower counts in production.
+
+### Investigation & Reproduction
+- `server/app.js` stored `leadsToday` and `counterDay` in process-local closure variables (lines 12–14), incremented/reset them only inside `POST /api/leads` (lines 53–57), and returned `leadsToday` directly from `GET /api/stats` (lines 62–64).
+- `web/src/Dashboard.jsx` polls `GET /api/stats` every 10 seconds.
+- Reproducing with two concurrent `createApp({ db, clock })` instances sharing an in-memory SQLite database plus a third restarted instance (clock advanced past midnight IST without a new `POST`):
+  - `db count`: `1`
+  - `instanceA` (handled `POST /api/leads`): `{ leadsToday: 1 }`
+  - `instanceB` (concurrent copy): `{ leadsToday: 0 }`
+  - `instanceC` (restarted instance): `{ leadsToday: 0 }`
+  - `instanceA` next day `GET /api/stats` (no new `POST`): `{ leadsToday: 1 }`
+- Read-only check on the seeded `data/lead-desk.db` showed `13` leads for `2026-12-23 IST` (`2026-12-22T18:30:00.000Z`–`2026-12-23T18:29:59.999Z`), none of which were counted on fresh startup.
+
+### Root Cause
+1. **Process-local in-memory state**: `leadsToday` lived in each server instance's RAM instead of SQLite.
+2. **Stale rollover on read**: `GET /api/stats` returned `leadsToday` without checking whether the date had changed; reset only occurred during `POST /api/leads`.
+3. **Host-local timezone rollover**: `clock().toDateString()` used the OS/process timezone instead of explicit IST (`+05:30`), causing rollover at `00:00 UTC` (`05:30 IST`) on UTC hosts.
+
+### Why Restarts and Multiple Lambda Instances Produce Inconsistent Counts
+AWS Lambda runs multiple concurrent API copies, freezes/shuts down idle copies, and routes requests to any copy. Each instance starts at `0` and counts only the `POST /api/leads` requests it personally handles, so polling `GET /api/stats` bounces between divergent in-memory counters and resets to `0` on cold starts or sibling instances.
+
+### Minimal Fix & Rationale
+In `server/app.js`, removed `leadsToday`, `counterDay`, and the reset/increment block in `POST /api/leads`. Added `istDayBounds(now)` (explicit `+05:30` start and end ISO strings derived from the injected clock) and updated `GET /api/stats` to run one parameterized SQLite query:
+
+```sql
+SELECT COUNT(*) AS count FROM leads WHERE created_at >= ? AND created_at <= ?
+```
+
+This preserves the `{ leadsToday: count }` contract and global counter semantics, keeps every instance consistent with persisted data, counts pre-existing/seeded leads immediately on startup, and rolls over at `00:00:00.000 IST` on read regardless of host timezone.
+
+### Query Performance Trade-off
+No new migration or index was added for this incident (`leads` currently has no index on `created_at`). The `COUNT(*)` performs a full table scan over a single ~10 ms DB round trip per 10-second dashboard poll, which is acceptable at current scale (400 seeded rows). An index on `leads(created_at)` can be added in a future migration if table size grows significantly.
+
+### Regression Tests & Results
+Added `test/stats.test.js` with four deterministic tests (`t.after()` and `try/finally` cleanup for servers, DBs, and child process):
+1. `multiple instances sharing one database return consistent leadsToday` (performs a real `POST /api/leads`, verifies persistence, pins clock to the persisted `created_at` to avoid midnight flakiness, asserts both instances return `{ leadsToday: 1 }`).
+2. `pre-existing persisted leads are counted immediately after startup` (asserts `{ leadsToday: 2 }` with 1 previous-day and 2 current-day leads).
+3. `IST midnight rollover updates GET /api/stats without a new POST` (`2026-12-23T23:59:59.999+05:30` → `1`, `2026-12-24T00:00:00.000+05:30` → `0`).
+4. `exact IST day boundaries are respected under TZ=UTC` (child Node process under `TZ=UTC` verifying 5 boundary leads at both late-night IST and midday IST return `{ leadsToday: 3 }`).
+
+- **Before fix (`node --test test/stats.test.js`)**: 0 pass, 4 fail (`1145.9853 ms`):
+  - Multi-instance test: `{ leadsToday: 0 }` vs expected `{ leadsToday: 1 }`
+  - Pre-existing leads test: `{ leadsToday: 0 }` vs expected `{ leadsToday: 2 }`
+  - Midnight rollover test: `{ leadsToday: 0 }` vs expected `{ leadsToday: 1 }`
+  - `TZ=UTC` boundary test: `{ atLateNight: { leadsToday: 0 }, atMidday: { leadsToday: 0 } }` vs expected `{ atLateNight: { leadsToday: 3 }, atMidday: { leadsToday: 3 } }`
+- **After fix (`node --test test/stats.test.js`)**: 4 pass, 0 fail (`1324.0281 ms`).
+- **Full suite after fix (`npm test`)**: 10 pass, 0 fail (`2572.3791 ms`).
+- **Build after fix (`npm run build`)**: succeeded (`2.94 s`).
