@@ -175,3 +175,63 @@ Added `test/leads-perf.test.js` covering:
 - **After fix (`node --test test/leads-perf.test.js`)**: 5 pass, 0 fail (`583.6393 ms`).
 - **Full suite after fix (`npm test`)**: 15 pass, 0 fail (`2489.8046 ms`).
 - **Build after fix (`npm run build`)**: succeeded (`1.72 s`).
+
+## Incident 4 — Sales manager can see Accounts team leads (and direct-ID authorization gaps)
+
+### Reported Symptom
+A sales manager can see leads belonging to the Accounts team.
+
+### Intended Permission Matrix
+Documented at the top of `server/lib/access.js` (lines 1–4):
+- `admin`: every lead
+- `manager`: every lead in their team
+- `member`: leads in their team that are assigned to them or unassigned
+
+| Role | Same-team (self) | Same-team (other owner) | Same-team (unassigned) | Other team |
+|---|---|---|---|---|
+| `admin` | Allow | Allow | Allow | Allow |
+| `manager` | Allow | Allow | Allow | Deny |
+| `member` | Allow | Deny | Allow | Deny |
+
+### Investigation & Root Causes
+1. **Reported manager visibility bug** (`server/lib/access.js`, line 6): `leadScope(user)` grouped `user.role === 'manager'` with `'admin'`, returning `{ where: '1 = 1', params: [] }` instead of filtering by `leads.team = ?`. Both Sales and Accounts managers saw every lead on `GET /api/leads`.
+2. **Additional related authorization defects discovered during investigation**:
+   - `GET /api/leads/:id` (`server/app.js`, lines 92–105) checked only `requireUser` (authentication) and queried `SELECT * FROM leads WHERE id = ?` without applying `leadScope`.
+   - `POST /api/leads/:id/notes` (`server/app.js`, lines 107–117) checked only `requireUser` and queried `SELECT id FROM leads WHERE id = ?` without applying `leadScope`, permitting unauthorized note writes.
+
+### Reproduction Results (Before → After)
+Isolated in-memory database with 5 users (`1`: admin/sales, `2`: sales manager, `3`: accounts manager, `4`: sales member, `5`: accounts member) and 5 leads (`1`: sales/member, `2`: sales/manager, `3`: sales/unassigned, `4`: accounts/member, `5`: accounts/unassigned):
+
+| Request | Before | After |
+|---|---|---|
+| Sales manager `GET /api/leads` | `200`, IDs `[1, 2, 3, 4, 5]` | `200`, IDs `[1, 2, 3]` |
+| Accounts manager `GET /api/leads` | `200`, IDs `[1, 2, 3, 4, 5]` | `200`, IDs `[4, 5]` |
+| Sales manager `GET /api/leads/4` (accounts) | `200` (exposed lead) | `404 { error: 'Lead not found' }` |
+| Sales manager `POST /api/leads/4/notes` (accounts) | `201` (note persisted) | `404 { error: 'Lead not found' }` |
+| Sales member `GET /api/leads/4` (accounts) | `200` (exposed lead) | `404 { error: 'Lead not found' }` |
+| Sales member `GET /api/leads/2` (sales, other owner) | `200` (exposed lead) | `404 { error: 'Lead not found' }` |
+| Sales member `POST /api/leads/4/notes` (accounts) | `201` (note persisted) | `404 { error: 'Lead not found' }` |
+| Persisted unauthorized notes on lead `4` | `2` | `0` |
+
+### Minimal Fix & Design Rationale
+1. **`server/lib/access.js`**: separated `manager` (`leads.team = ?` with `[user.team]`) from `admin` (`1 = 1`), kept `member` explicit, and made unknown roles fail closed (`1 = 0`).
+2. **`server/app.js`**: reused `leadScope(req.user)` in both `GET /api/leads/:id` and `POST /api/leads/:id/notes` via parameterized `WHERE leads.id = ? AND (${scope.where})`.
+- **Why `404` instead of `403`**: matches the existing API convention (`401` for unauthenticated, `404` for missing leads) and avoids disclosing whether an out-of-scope lead ID exists.
+- **Fail-closed unknown roles**: returning `1 = 0` prevents accidental exposure if a new role is introduced before updating `leadScope`.
+- **Query efficiency preserved**: `GET /api/leads` still executes exactly `2` queries (Incident 3 regression tests continue to pass), and `GET /api/leads/:id` and `POST /api/leads/:id/notes` add zero extra queries.
+- **Authentication scope**: the `x-user-id` header demonstration mechanism described in `README.md` is intentionally unchanged and outside this incident's scope.
+
+### Regression Tests & Results
+Added `test/access.test.js` (11 independent tests with `t.after()` cleanup) covering `leadScope` predicates + fail-closed unknown role, `401` on missing/invalid `x-user-id`, full `admin` access, `sales` and `accounts` manager list scoping, legitimate same-team manager access, manager denial (`404`, no note persisted) on other-team reads/writes, legitimate `member` access, and `member` denial (`404`, no note persisted) on other-team and other-owner same-team reads/writes.
+
+- **Before fix (`node --test test/access.test.js`)**: 4 pass, 7 fail (`661.4663 ms`):
+  - `leadScope`: `{ where: '1 = 1', params: [] }` vs expected `{ where: 'leads.team = ?', params: ['sales'] }`
+  - `sales manager lists only sales leads`: `[1, 2, 3, 4, 5, 6]` vs expected `[1, 2, 3]`
+  - `accounts manager lists only accounts leads`: `[1, 2, 3, 4, 5, 6]` vs expected `[4, 5, 6]`
+  - `managers cannot retrieve other-team leads by ID`: `200 !== 404`
+  - `managers cannot add notes to other-team leads`: `201 !== 404`
+  - `member cannot retrieve other-team or other-owner leads`: `200 !== 404`
+  - `member cannot add notes to other-team or other-owner leads`: `201 !== 404`
+- **After fix (`node --test test/access.test.js`)**: 11 pass, 0 fail (`1209.9883 ms`).
+- **Full suite after fix (`npm test`)**: 26 pass, 0 fail (`2279.2175 ms`).
+- **Build after fix (`npm run build`)**: succeeded (`2.30 s`).
