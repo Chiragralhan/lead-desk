@@ -99,3 +99,79 @@ Added `test/stats.test.js` with four deterministic tests (`t.after()` and `try/f
 - **After fix (`node --test test/stats.test.js`)**: 4 pass, 0 fail (`1324.0281 ms`).
 - **Full suite after fix (`npm test`)**: 10 pass, 0 fail (`2572.3791 ms`).
 - **Build after fix (`npm run build`)**: succeeded (`2.94 s`).
+
+## Incident 3 — Leads list takes several seconds to load with a few hundred leads
+
+### Reported Symptom
+Loading the leads list (`GET /api/leads`) takes several seconds in production with a few hundred leads.
+
+### Investigation & Request Flow
+- `web/src/LeadList.jsx` sends a single `GET /api/leads` request on mount.
+- In `server/app.js`, the handler ran:
+  1. `SELECT * FROM users WHERE id = ?` in `requireUser` (1 query).
+  2. `SELECT * FROM leads WHERE ${scope.where} ORDER BY created_at DESC` (1 query).
+  3. Inside `leads.map(...)`:
+     - `SELECT name FROM users WHERE id = ?` once per lead with non-null `owner_id`.
+     - `SELECT COUNT(*) AS count FROM notes WHERE lead_id = ?` once per lead (always).
+- This created an **N+1 (up to `2N + 2`)** query pattern (`2 + N + assigned_leads`).
+- `EXPLAIN QUERY PLAN` showed `notes` had no index on `lead_id`, causing `SCAN notes` (a full table scan of `notes`) once for every single lead returned (`400` full scans for `400` leads).
+
+### Root Cause
+Per-lead database queries executed inside `leads.map(...)` in `GET /api/leads` (`server/app.js`), multiplying network round trips linearly with the number of leads. Against a hosted SQLite database with ~10 ms latency per query (`README.md`), hundreds of sequential queries accumulate into multiple seconds.
+
+### Minimal Fix & Rationale
+Replaced the separate lead query and per-lead mapping loop in `GET /api/leads` (`server/app.js`) with one set-based SQL query using `LEFT JOIN` and a pre-aggregated `notes` subquery:
+
+```sql
+SELECT
+  leads.*,
+  users.name AS owner_name,
+  COALESCE(n.notes_count, 0) AS notes_count
+FROM leads
+LEFT JOIN users ON users.id = leads.owner_id
+LEFT JOIN (
+  SELECT lead_id, COUNT(*) AS notes_count
+  FROM notes
+  GROUP BY lead_id
+) n ON n.lead_id = leads.id
+WHERE ${scope.where}
+ORDER BY leads.created_at DESC
+```
+
+- Preserves all `leads.*` fields, `owner_name` (`null` when unassigned), `notes_count` (`0` when no notes), descending `created_at` ordering, and existing `scope.where` / `scope.params` binding verbatim.
+- Reduces database round trips to a constant `2` per request (1 auth lookup + 1 leads query). Overall SQL execution work still scales with table size (single scan of `leads` and single scan of `notes`), not constant SQL complexity.
+- Optimized `EXPLAIN QUERY PLAN`:
+  - `MATERIALIZE n` → `SCAN notes` + `USE TEMP B-TREE FOR GROUP BY` (scanned once instead of `N` times)
+  - `SCAN leads`
+  - `SEARCH users USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN`
+  - `BLOOM FILTER ON n (lead_id=?)`
+  - `SEARCH n USING AUTOMATIC COVERING INDEX (lead_id=?) LEFT-JOIN`
+  - `USE TEMP B-TREE FOR ORDER BY`
+
+### Why No Index Migration, Caching, or Pagination Was Introduced
+Eliminating `669 → 2` database round trips removes the dominant latency bottleneck (~6,690 ms → ~20 ms estimated network RTT). At the current scale of a few hundred leads, a single scan of `leads` and `notes` completes quickly in SQLite without needing a schema migration, cache layer, or breaking pagination changes.
+
+### Before / After Query Counts & Estimated Production Latency
+*Note: local timings were measured against local SQLite (first run per process includes startup/cold overhead). Production latency values are **estimates only**, computed as `queryCount × 10 ms` from the round-trip assumption in `README.md`, not measured production performance.*
+
+| Dataset | Returned | Before (Queries) | After (Queries) | Before Est. RTT (10 ms/q) | After Est. RTT (10 ms/q) | Local Time (Before → After) |
+|---|---:|---:|---:|---:|---:|---|
+| In-memory (`N = 10`) | 10 | 19 | 2 | ~190 ms | ~20 ms | 47.18 ms → 117.73 ms *(cold first fetch)* |
+| In-memory (`N = 100`) | 100 | 169 | 2 | ~1,690 ms | ~20 ms | 13.15 ms → 30.29 ms |
+| In-memory (`N = 400`) | 400 | 669 | 2 | ~6,690 ms | ~20 ms | 29.48 ms → 16.15 ms |
+| Seeded `data/lead-desk.db` | 400 | 669 | 2 | ~6,690 ms | ~20 ms | 24.54 ms → 14.05 ms |
+
+### Regression Tests & Results
+Added `test/leads-perf.test.js` covering:
+1. `GET /api/leads executes exactly 2 queries for 10 and 100 leads` (subtests for `10` and `100` leads with mixed owners and 0–2 notes; instruments statement execution during the HTTP request only).
+2. `GET /api/leads preserves all lead fields, owner_name, notes_count, and descending created_at order`.
+3. `GET /api/leads preserves member scope and executes exactly 2 queries`.
+
+- **Before fix (`node --test test/leads-perf.test.js`)**: 1 pass, 4 fail (`606.9254 ms`):
+  - `10 leads`: `19 !== 2`
+  - `100 leads`: `169 !== 2`
+  - `member scope`: `5 !== 2`
+  - `field/order correctness`: passed
+- **After fix (`node --test test/leads-perf.test.js`)**: 5 pass, 0 fail (`583.6393 ms`).
+- **Full suite after fix (`npm test`)**: 15 pass, 0 fail (`2489.8046 ms`).
+- **Build after fix (`npm run build`)**: succeeded (`1.72 s`).
