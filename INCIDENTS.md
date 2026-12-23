@@ -235,3 +235,64 @@ Added `test/access.test.js` (11 independent tests with `t.after()` cleanup) cove
 - **After fix (`node --test test/access.test.js`)**: 11 pass, 0 fail (`1209.9883 ms`).
 - **Full suite after fix (`npm test`)**: 26 pass, 0 fail (`2279.2175 ms`).
 - **Build after fix (`npm run build`)**: succeeded (`2.30 s`).
+
+## Incident 5 — Existing notes became empty after database migration
+
+### Reported Symptom
+Existing notes display blank content in the lead detail view after the migration adding `notes.content`.
+
+### Notes Schema Evolution
+- `001_init.sql`: creates `users`, `leads`, and `outbox`.
+- `002_notes.sql`: creates `notes` with original column `body TEXT NOT NULL`.
+- `003_notes_content.sql`: adds nullable `content TEXT` (defaulting to `NULL` for existing rows) and attempts to backfill from `body`.
+- `GET /api/leads/:id` (`server/app.js`) reads `notes.content AS text`, rendered as `<p>{n.text}</p>` in `web/src/LeadDetail.jsx`.
+- `POST /api/leads/:id/notes` (`server/app.js`) already dual-writes both `body` and `content`.
+
+### Root Cause
+In `server/migrations/003_notes_content.sql` (lines 3–4), the backfill `WHERE` predicate is inverted:
+
+```sql
+ALTER TABLE notes ADD COLUMN content TEXT;
+UPDATE notes SET content = body WHERE content IS NOT NULL;
+```
+
+Immediately after `ALTER TABLE`, every existing row has `content = NULL`, so `WHERE content IS NOT NULL` matched zero rows.
+
+### Historical Reproduction & Local DB Observation
+- **Isolated `:memory:` historical upgrade (`001` → `002` → legacy notes → `003`)**:
+  - Legacy note rows `1` and `2` retained their original `body` values while `content` was `NULL`.
+  - `GET /api/leads/1` returned `text: null` for both legacy notes, while a post-`003` note created via `POST /api/leads/1/notes` had both `body` and `content` populated and returned its text normally.
+- **Read-only inspection of local seeded database (`data/lead-desk.db`)** *(distinct from legacy production data)*:
+  - `schema_migrations` recorded `001_init.sql`, `002_notes.sql`, and `003_notes_content.sql`.
+  - All `399` seeded notes had non-empty `body` and `content = NULL`, because `server/seed.js` runs `migrate(db)` first and then inserted only `body` (omitting `content`).
+- **Recoverability**: Original note text remains intact in `notes.body` (`TEXT NOT NULL`) for every row affected by migration `003` or `server/seed.js`. Production data has not been modified here; recovery assumes `body` was not externally overwritten or dropped.
+
+### Minimal Fix & Rationale
+1. **Added `server/migrations/004_backfill_notes_content.sql`** (leaving `001`–`003` byte-for-byte unchanged, since applied migrations tracked in `schema_migrations` must never be edited):
+
+   ```sql
+   -- Backfill notes.content from legacy notes.body for rows missed by migration 003.
+   -- Preserve all existing non-NULL content.
+   UPDATE notes SET content = body WHERE content IS NULL;
+   ```
+
+   - Repairs all recoverable `content IS NULL` rows while preserving existing non-NULL content (including edited newer content and intentionally empty `''` strings).
+   - Preserves `id`, `lead_id`, `author_id`, `body`, `created_at`, and row counts.
+   - Safe on fresh installs (no-op on empty `notes`), idempotent on SQL rerun, and executed inside `BEGIN` / `COMMIT` / `ROLLBACK` by `migrate(db)`.
+2. **Updated `server/seed.js`**: populates both `body` and `content` with the same note text so freshly seeded databases do not recreate `content = NULL` rows after migration `004` has already run.
+3. No changes were made to `GET /api/leads/:id` or `POST /api/leads/:id/notes` (no `COALESCE` fallback added), because the repaired data matches the existing API contract.
+
+### Regression Tests & Results
+Added `test/migrations.test.js` (3 tests with `t.after()` cleanup for servers, DBs, and temp dirs):
+1. `historical upgrade repairs legacy NULL note content without overwriting non-NULL content` — applies `001`–`002`, inserts legacy notes, applies `003` unchanged via `migrate()`, confirms `content = NULL`, adds post-`003` fixtures (edited newer content, intentionally empty `''`, normal post-`003` note), runs real `migrate(db)`, asserts full row metadata preservation, exact `GET /api/leads/1` text output, migration-runner idempotency, and SQL rerun idempotency.
+2. `fresh install applies all migrations and second run applies none`.
+3. `seed script populates non-NULL note content matching body in isolated DB` — runs `server/seed.js` with `DB_PATH` pointing to a temp directory (never touching `data/lead-desk.db`).
+
+- **Before fix (`node --test test/migrations.test.js`)**: 1 pass, 2 fail (`975.3367 ms`):
+  - Historical upgrade test: legacy notes `1` and `2` remained `content: null` vs expected `'Legacy note 1: called client'` and `'Legacy note 2: sent quote'`.
+  - Seed script test: `399 !== 0` seeded notes had `content IS NULL`.
+  - Fresh install test: passed.
+- **After fix (`node --test test/migrations.test.js`)**: 3 pass, 0 fail (`1089.4612 ms`).
+- **Full suite after fix (`npm test`)**: 29 pass, 0 fail (`2122.306 ms`).
+- **Build after fix (`npm run build`)**: succeeded (`1.75 s`).
+- **Integrity verification**: SHA-256 checksums for `data/lead-desk.db` and `server/migrations/001`–`003` are unchanged from before implementation.
